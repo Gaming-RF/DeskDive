@@ -50,16 +50,15 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 ## COSMIC (Pop!_OS)
 
-COSMIC always runs XWayland, so automatic detection picks the X11 backend, which only sees X11 windows there. When no X11 window is visible, capture reports that instead of returning a black frame. Choose the native session to see the whole desktop:
+DeskDive uses native Wayland on COSMIC automatically, even though COSMIC also runs XWayland, because the X11 view there contains none of the native desktop. `deskdive doctor` shows the selected backend. To drive X11 windows instead, choose that session:
 
 ```sh
-deskdive doctor --session wayland
-deskdive ui --session wayland
-export DESKDIVE_SESSION=wayland   # or make it the default for your shell
+deskdive ui --session x11
+export DESKDIVE_SESSION=x11   # or make it the default for your shell
 ```
 
 - Capture needs a compositor with `ext-image-copy-capture-v1`, as in current COSMIC releases. Install DeskDive natively: compositors may withhold screen capture from Flatpak and other sandboxed clients.
-- Like every native Wayland session, this is capture and HUD only: DeskDive cannot click or type. `--session x11` can drive X11 (XWayland) windows, but cannot see native ones.
+- Like every native Wayland session, this is capture and HUD only: DeskDive cannot click or type. `--session x11` can drive X11 (XWayland) windows, but cannot see native ones, and reports an error when no X11 window is visible.
 - On a nested `cosmic-comp` 1.12, displays rotated by 90° or 270° are captured upright but partly black. `grim` 1.5 returns the same pixels, so this comes from the compositor.
 
 ## KDE Plasma registration
@@ -68,6 +67,6 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 
 ## Stage 3 and Stage 4 gating on native Wayland
 
-Stage 3 native input actuation and Stage 4 trusted confirmation cards remain strictly gated behind independent per-compositor hardware proof (including physical `evdev` `t2 - t0 <= 100 ms` takeover latency). Container tests carry no `/dev/input/event*` devices, so native Wayland stays capture-only by default. On Wayland desktops exposing XWayland, `--session x11` provides full interactive confirmation and AT-SPI2 semantic reads (with live sampled window identity checks). Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection can select X11 when both are reachable.
+Stage 3 native input actuation and Stage 4 trusted confirmation cards remain strictly gated behind independent per-compositor hardware proof (including physical `evdev` `t2 - t0 <= 100 ms` takeover latency). Container tests carry no `/dev/input/event*` devices, so native Wayland stays capture-only by default. On Wayland desktops exposing XWayland, `--session x11` provides full interactive confirmation and AT-SPI2 semantic reads (with live sampled window identity checks). Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection selects X11 when both are reachable, except on COSMIC.
 
 Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.
