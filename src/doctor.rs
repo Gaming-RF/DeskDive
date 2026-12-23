@@ -428,7 +428,15 @@ async fn wayland_display(
             return Ok(());
         }
     }
-    let fix = "check that grim is installed and the compositor supports screen capture";
+    #[cfg(feature = "wayland")]
+    let grim = deskdive::desktop::wayland::CaptureTool::detect().command() == Some("grim");
+    #[cfg(not(feature = "wayland"))]
+    let grim = true;
+    let fix = if grim {
+        "check that grim is installed and the compositor supports screen capture"
+    } else {
+        "check that the compositor supports screen capture and DeskDive runs outside a sandbox"
+    };
 
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
@@ -869,7 +877,9 @@ pub(crate) async fn models(
 }
 
 fn desktop_error_fix(message: &str) -> &'static str {
-    if message.contains("GNOME XWayland") || message.contains("--session wayland") {
+    if message.contains("COSMIC XWayland") {
+        "deskdive doctor --session wayland"
+    } else if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
     } else {
         DISPLAY_FIX
@@ -1131,6 +1141,9 @@ mod tests {
         let masked = desktop_error_fix("GNOME XWayland returned a blank desktop.");
         assert!(!masked.contains("xvfb-run"));
         assert!(masked.contains("--session wayland"));
+        // COSMIC has no Xorg session to fall back to.
+        let cosmic = desktop_error_fix("COSMIC XWayland returned a blank desktop");
+        assert_eq!(cosmic, "deskdive doctor --session wayland");
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
     }
 }

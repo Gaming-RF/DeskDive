@@ -60,13 +60,22 @@ impl X11Desktop {
         frame: &RgbaImage,
         gnome_wayland: bool,
     ) -> Option<&'static str> {
-        (gnome_wayland && frame.pixels().all(|p| p[0] | p[1] | p[2] == 0)).then_some(
+        (gnome_wayland && is_black(frame)).then_some(
             "GNOME XWayland returned a blank desktop. For capture only, use a Wayland-enabled build with --session wayland and approve monitor sharing in the GNOME portal (xdg-desktop-portal-gnome, gst-launch-1.0 and the PipeWire plugin). Stock GNOME lacks zwlr_layer_shell_v1 for a visible HUD. Follow guidance in the terminal or sign in to GNOME on Xorg with --session x11 for desktop control."
         )
     }
 }
 
-fn gnome_wayland() -> bool {
+fn is_black(frame: &RgbaImage) -> bool {
+    frame.pixels().all(|p| p[0] | p[1] | p[2] == 0)
+}
+
+/// COSMIC runs XWayland rootless, so native windows, the panel and the
+/// wallpaper never reach its root window.
+const COSMIC_BLANK: &str = "COSMIC XWayland returned a blank desktop, because it only shows X11 windows. To see the whole COSMIC desktop, use a Wayland-enabled build with --session wayland (capture and HUD only, no clicks or typing).";
+
+/// Whether this Wayland session's desktop name satisfies `matches`.
+fn wayland_desktop(matches: impl Fn(&str) -> bool) -> bool {
     let env = |key| std::env::var(key).unwrap_or_default().to_ascii_lowercase();
     let session = env("XDG_SESSION_TYPE");
     (session == "wayland" || (session.is_empty() && !env("WAYLAND_DISPLAY").is_empty()))
@@ -76,14 +85,12 @@ fn gnome_wayland() -> bool {
             "DESKTOP_SESSION",
         ]
         .into_iter()
-        .any(|key| {
-            let name = env(key);
-            name.contains("gnome") || name == "ubuntu"
-        })
+        .any(|key| matches(&env(key)))
 }
 
 pub(super) struct Capture {
     gnome_wayland: bool,
+    cosmic_wayland: bool,
     key: ScreenKey,
     composite: Option<composite::CompositeCapture>,
     readback: Readback,
@@ -124,14 +131,21 @@ impl Capture {
             )
         })()
         .ok();
-        let gnome_wayland = gnome_wayland();
+        let gnome_wayland = wayland_desktop(|name| name.contains("gnome") || name == "ubuntu");
+        let cosmic_wayland = wayland_desktop(|name| name.contains("cosmic"));
         if gnome_wayland {
             tracing::warn!(
                 "GNOME may mask XWayland screenshots. Use --session wayland with the ScreenCast portal for capture only and follow guidance in the terminal. Stock GNOME lacks zwlr_layer_shell_v1 for a visible HUD. Sign in on Xorg for desktop control."
             );
         }
+        if cosmic_wayland {
+            tracing::warn!(
+                "XWayland shows only X11 windows on COSMIC. Use --session wayland to capture the whole desktop, without clicks or typing."
+            );
+        }
         Ok(Self {
             gnome_wayland,
+            cosmic_wayland,
             key: ScreenKey::new(screen, s.root),
             composite: composite::CompositeCapture::new(conn, screen).ok(),
             readback: Readback {
@@ -150,6 +164,9 @@ impl Capture {
         let frame = self.grab_frame(conn, b)?;
         if let Some(hint) = X11Desktop::blank_capture_diagnostic(&frame, self.gnome_wayland) {
             return Err(hint.into());
+        }
+        if self.cosmic_wayland && is_black(&frame) {
+            return Err(COSMIC_BLANK.into());
         }
         Ok(frame)
     }
