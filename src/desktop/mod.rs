@@ -87,6 +87,10 @@ pub fn platform_desktop_with_settings(
         match resolve() {
             Outcome::Ready { control, .. } => {
                 match control.note {
+                    // Native Wayland was picked without being asked for.
+                    Some(note) if control.backend == crate::session::Session::Wayland => {
+                        tracing::warn!("{note}");
+                    }
                     Some(note) => tracing::info!("{note}"),
                     None if control.backend == crate::session::Session::Wayland => {
                         tracing::warn!(

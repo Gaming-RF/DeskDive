@@ -13,7 +13,8 @@
 //! Detection says what the desktop *is*. [`Control`] says which backend DeskDive
 //! can drive on it today. They differ on a Wayland desktop with XWayland: until
 //! native Wayland control exists, it is still driven through XWayland, as it
-//! always has been. Both come out of [`resolve`], so `run`, `mcp`, `bench`,
+//! always has been. COSMIC is the exception: its XWayland shows none of the
+//! native desktop, so seeing all of it wins. Both come out of [`resolve`], so `run`, `mcp`, `bench`,
 //! `doctor` and the overlay all make the same decision.
 //!
 //! This module never prompts by itself. The binary decides when asking is safe,
@@ -256,12 +257,27 @@ pub struct Control {
 const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Native Wayland \
     control is capture-only for now. Try it with --session wayland.";
 
+const COSMIC_NOTE: &str = "COSMIC desktop, captured natively. Clicks and typing are not available \
+    yet. Use --session x11 to drive its X11 windows only.";
+
+/// COSMIC itself, not a wlroots compositor nested in it, which inherits
+/// `XDG_CURRENT_DESKTOP`.
+fn cosmic(probe: &impl Probe) -> bool {
+    probe.var("XDG_CURRENT_DESKTOP").is_some_and(|names| {
+        names
+            .split(':')
+            .any(|name| name.trim().eq_ignore_ascii_case("cosmic"))
+    }) && probe.var("SWAYSOCK").is_none()
+        && probe.var("HYPRLAND_INSTANCE_SIGNATURE").is_none()
+}
+
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";
 
 /// Native Wayland is capture-only, so a Wayland session that also offers
 /// XWayland keeps using X11 unless the user chose Wayland. That is what
-/// DeskDive did before sessions were detected.
+/// DeskDive did before sessions were detected. On COSMIC the X11 view is blank
+/// apart from X11 windows, so a build that can use native Wayland does.
 pub fn control_with(
     probe: &impl Probe,
     session: Session,
@@ -276,6 +292,12 @@ pub fn control_with(
         Session::Wayland => {
             // Only a guess is second-guessed. When the user chose Wayland, X11
             // is never consulted: a hung X server must not stall that choice.
+            if matches!(how, How::Detected(_)) && wayland_built && cosmic(probe) {
+                return Ok(Control {
+                    backend: Session::Wayland,
+                    note: Some(COSMIC_NOTE),
+                });
+            }
             let xwayland = matches!(how, How::Detected(_))
                 && probe
                     .var("DISPLAY")
@@ -750,6 +772,48 @@ mod tests {
                     .is_some_and(|n| n.contains("--session wayland")),
                 "built={built}"
             );
+        }
+    }
+
+    #[test]
+    fn a_detected_cosmic_desktop_is_native_unless_overridden() {
+        let on = |vars: &[(&'static str, &'static str)]| {
+            let mut fake = hyprland();
+            fake.vars.extend(vars.iter().copied());
+            fake
+        };
+        let backend = |fake: &Fake, requested, built| {
+            ready(resolve_with(fake, requested, None, built)).1.backend
+        };
+        let cosmic = on(&[("XDG_CURRENT_DESKTOP", "COSMIC")]);
+        let (session, control) = ready(resolve_with(&cosmic, None, None, true));
+        assert_eq!(session, Session::Wayland);
+        assert_eq!(control.backend, Session::Wayland);
+        assert!(control.note.is_some_and(|n| n.contains("--session x11")));
+
+        // The X11 windows stay one flag or variable away, and a build that
+        // cannot drive Wayland still gets them.
+        assert_eq!(backend(&cosmic, Some(Session::X11), true), Session::X11);
+        assert_eq!(backend(&cosmic, None, false), Session::X11);
+        let env = on(&[
+            ("XDG_CURRENT_DESKTOP", "COSMIC"),
+            ("DESKDIVE_SESSION", "x11"),
+        ]);
+        assert_eq!(backend(&env, None, true), Session::X11);
+
+        // Other desktops, and compositors nested in COSMIC, are unchanged.
+        for vars in [
+            [
+                ("XDG_CURRENT_DESKTOP", "KDE"),
+                ("DESKTOP_SESSION", "cosmic"),
+            ],
+            [("XDG_CURRENT_DESKTOP", "COSMIC"), ("SWAYSOCK", "/run/s")],
+            [
+                ("XDG_CURRENT_DESKTOP", "COSMIC"),
+                ("HYPRLAND_INSTANCE_SIGNATURE", "h"),
+            ],
+        ] {
+            assert_eq!(backend(&on(&vars), None, true), Session::X11, "{vars:?}");
         }
     }
 

@@ -80,7 +80,7 @@ Official prebuilt binaries and `SHA256SUMS` are published only on [GitHub Releas
 
 - **Windows**: Binaries are not Authenticode-signed yet. Verify against [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) and click **More info -> Run anyway** if SmartScreen prompts.
 - **macOS**: Clear quarantine (`xattr -d com.apple.quarantine "$(command -v deskdive)"`) after checking `SHA256SUMS`, then grant Screen Recording and Accessibility. See [docs/macos.md](docs/macos.md).
-- **Linux X11 / Wayland**: Release archives include `--features wayland` and target `GLIBC 2.39` (Ubuntu 24.04). KDE Plasma users should run `deskdive register` once. See [docs/wayland.md](docs/wayland.md).
+- **Linux X11 / Wayland**: Release archives include `--features wayland` and target `GLIBC 2.39` (Ubuntu 24.04). KDE Plasma users should run `deskdive register` once. On COSMIC (Pop!_OS), DeskDive sees the whole desktop but cannot click or type yet. See [docs/wayland.md](docs/wayland.md).
 
 </details>
 

@@ -59,7 +59,7 @@ libc = "0.2"
 bitflags = { version = "2", optional = true }
 wayland-backend = { version = "0.3", optional = true }
 wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "staging", "unstable"] }
 wayland-scanner = { version = "0.31", optional = true }
 x11rb = { version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
 zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }

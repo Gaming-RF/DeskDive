@@ -818,21 +818,39 @@ fn roundtrip_within(
     state.synced = false;
     let qh = queue.handle();
     let _callback = connection.display().sync(&qh, ());
+    let what = "Wayland output discovery";
+    if dispatch_until(connection, queue, state, deadline, what, |s| s.synced)? {
+        Ok(())
+    } else {
+        Err(unavailable(
+            "KWin output discovery did not answer within 3s",
+        ))
+    }
+}
+
+/// Flush and dispatch `queue` until `done`, or return false at `deadline`. A
+/// stalled compositor never blocks the caller beyond that.
+pub(super) fn dispatch_until<S>(
+    connection: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    deadline: Instant,
+    what: &str,
+    done: impl Fn(&S) -> bool,
+) -> Result<bool, DesktopError> {
     connection
         .flush()
-        .map_err(|e| unavailable(format!("Wayland output discovery: {e}")))?;
+        .map_err(|e| unavailable(format!("{what}: {e}")))?;
     loop {
         queue
             .dispatch_pending(state)
-            .map_err(|e| unavailable(format!("Wayland output discovery: {e}")))?;
-        if state.synced {
-            return Ok(());
+            .map_err(|e| unavailable(format!("{what}: {e}")))?;
+        if done(state) {
+            return Ok(true);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(unavailable(
-                "KWin output discovery did not answer within 3s",
-            ));
+            return Ok(false);
         }
         if let Some(guard) = queue.prepare_read() {
             let mut pollfd = libc::pollfd {
@@ -849,7 +867,7 @@ fn roundtrip_within(
                 if error.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(unavailable(format!("Wayland output discovery: {error}")));
+                return Err(unavailable(format!("{what}: {error}")));
             }
             if ready == 0 {
                 continue;
@@ -859,7 +877,7 @@ fn roundtrip_within(
                 Err(wayland_client::backend::WaylandError::Io(error))
                     if wayland_read_retryable(&error) => {}
                 Err(error) => {
-                    return Err(unavailable(format!("Wayland output discovery: {error}")));
+                    return Err(unavailable(format!("{what}: {error}")));
                 }
             }
         } else {
@@ -926,6 +944,11 @@ impl OutputWatcher {
             registry,
             manager,
         })
+    }
+
+    /// The already established connection, for further queues on it.
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
     }
 
     pub(super) fn snapshot(&mut self) -> Result<Vec<LogicalOutput>, DesktopError> {

@@ -76,6 +76,39 @@ fn kde_sessions_use_kwin_and_wlroots_uses_grim() {
 }
 
 #[test]
+fn cosmic_sessions_copy_outputs_natively() {
+    use CaptureTool::{Grim, ImageCopy, Portal};
+    for (current, session) in [
+        (Some("COSMIC"), None),
+        (Some("pop:COSMIC"), None),
+        (Some("COSMIC"), Some("plasma")),
+        (None, Some("cosmic")),
+        (None, Some("/usr/share/wayland-sessions/cosmic.desktop")),
+    ] {
+        assert_eq!(
+            CaptureTool::from_session(current, session, None),
+            ImageCopy,
+            "{current:?}/{session:?}"
+        );
+    }
+    // Pop!_OS 22.04 is GNOME, and a compositor nested in COSMIC is not COSMIC.
+    assert_eq!(
+        CaptureTool::from_session(Some("pop:GNOME"), Some("pop"), None),
+        Portal
+    );
+    assert_eq!(
+        CaptureTool::from_session(Some("sway"), Some("cosmic"), None),
+        Grim
+    );
+    assert_eq!(
+        CaptureTool::detect_from(Some("COSMIC"), None, None, None, Some("sway.sock")),
+        Grim
+    );
+    // Nothing to install, so no missing helper can be reported.
+    assert_eq!(ImageCopy.command(), None);
+}
+
+#[test]
 fn a_spectacle_scratch_directory_is_private_and_removed_on_drop() {
     let shot = TempShot::new().unwrap();
     let dir = shot.dir.clone();

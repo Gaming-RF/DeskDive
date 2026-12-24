@@ -1,7 +1,8 @@
 //! Optional, capture-only Wayland path. Compositors differ in how they expose
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
-//! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
-//! session-scoped ScreenCast portal stream, also available as a KDE fallback.
+//! serves native screenshots over `org.kde.KWin.ScreenShot2`. COSMIC (Pop!_OS)
+//! implements `ext-image-copy-capture-v1`, which DeskDive speaks itself. GNOME
+//! uses a session-scoped ScreenCast portal stream, also a KDE fallback.
 //! No global input capabilities are assumed in a Wayland session.
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use super::kwin::{self, LogicalOutput};
 use super::*;
 
 mod hyprland;
+mod image_copy;
 mod physical;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,7 @@ struct Plasma {
 
 enum OutputCapture {
     Grim,
+    ImageCopy(Box<image_copy::ImageCopy>),
     KWin(KWinWorker),
     Spectacle,
 }
@@ -74,6 +77,7 @@ pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureTool {
     Grim,
+    ImageCopy,
     KWin,
     Spectacle,
     Portal,
@@ -82,7 +86,9 @@ pub enum CaptureTool {
 impl CaptureTool {
     /// KWin does not implement wlr-screencopy, so KDE sessions call KWin's
     /// ScreenShot2 D-Bus interface directly, then the portal or Spectacle.
-    /// GNOME uses the portal. wlroots compositors use grim.
+    /// GNOME uses the portal. COSMIC implements ext-image-copy-capture but not
+    /// wlr-screencopy, which grim before 1.5 requires (Ubuntu and Pop!_OS
+    /// 24.04 ship 1.4). wlroots compositors use grim.
     pub fn detect() -> Self {
         Self::detect_from(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
@@ -124,6 +130,11 @@ impl CaptureTool {
                 part.contains("gnome") || part == "ubuntu"
             })
         };
+        let mentions_cosmic = |value: &str| {
+            value
+                .split([':', '/', '.'])
+                .any(|part| part.trim().eq_ignore_ascii_case("cosmic"))
+        };
         // XDG_CURRENT_DESKTOP describes the compositor this client is actually
         // running in. DESKTOP_SESSION and KDE_FULL_SESSION can leak in from a
         // parent Plasma session when a nested compositor starts, so they are
@@ -132,13 +143,18 @@ impl CaptureTool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            return if mentions_kde(current) {
+            return if mentions_cosmic(current) {
+                Self::ImageCopy
+            } else if mentions_kde(current) {
                 Self::KWin
             } else if mentions_gnome(current) {
                 Self::Portal
             } else {
                 Self::Grim
             };
+        }
+        if desktop_session.is_some_and(mentions_cosmic) {
+            return Self::ImageCopy;
         }
         if desktop_session.is_some_and(mentions_gnome) {
             return Self::Portal;
@@ -155,6 +171,7 @@ impl CaptureTool {
     pub fn name(self) -> &'static str {
         match self {
             Self::Grim => "grim",
+            Self::ImageCopy => "ext-image-copy-capture-v1",
             Self::KWin => "KWin ScreenShot2",
             Self::Portal => "ScreenCast portal (PipeWire)",
             Self::Spectacle => "spectacle",
@@ -165,7 +182,7 @@ impl CaptureTool {
     pub fn command(self) -> Option<&'static str> {
         match self {
             Self::Grim => Some("grim"),
-            Self::KWin => None,
+            Self::ImageCopy | Self::KWin => None,
             Self::Portal => Some("gst-launch-1.0"),
             Self::Spectacle => Some("spectacle"),
         }
@@ -177,6 +194,7 @@ impl CaptureTool {
                 "screen capture on Wayland needs `grim`. Install it with your package manager \
                  (pacman -S grim, apt install grim, dnf install grim)"
             }
+            Self::ImageCopy => "ext-image-copy-capture-v1 is not available",
             Self::KWin => "KWin ScreenShot2 is not available",
             Self::Portal => {
                 "Wayland ScreenCast needs the desktop portal, PipeWire and GStreamer (gst-launch-1.0, pipewiresrc, videorate, videoconvert and pngenc)"
@@ -194,6 +212,7 @@ impl CaptureTool {
             // slow means a wedged compositor, and waiting longer would hang
             // `doctor` and the session.
             Self::Grim => Duration::from_secs(10),
+            Self::ImageCopy => Duration::from_secs(10),
             Self::KWin => KWIN_TIMEOUT,
             Self::Portal => Duration::from_secs(60),
             // Spectacle starts a Qt process and PNG-encodes the whole desktop,
@@ -1273,6 +1292,33 @@ fn capture_grim_with(
     map_spectacle_frame(&frame, monitors, bounds)
 }
 
+/// Every output is copied natively, so there is no scaled full-desktop retry. A
+/// size mismatch means the layout changed since the last snapshot.
+fn capture_image_copy_region(
+    source: &mut image_copy::ImageCopy,
+    monitors: &[WaylandMonitor],
+    bounds: Rect,
+) -> Result<RgbaImage, DesktopError> {
+    let hit = capture_targets(monitors, bounds)?;
+    let mut canvas = blank_canvas(bounds)?;
+    for monitor in hit {
+        let expected = monitor.info.bounds;
+        let shot = source.capture(&monitor.info.id)?;
+        if shot.dimensions() != (expected.width, expected.height) {
+            return Err(DesktopError::Backend(format!(
+                "Wayland output {} returned {}x{}, expected {}x{}",
+                monitor.info.id,
+                shot.width(),
+                shot.height(),
+                expected.width,
+                expected.height
+            )));
+        }
+        copy_monitor(&mut canvas, bounds, &shot, expected);
+    }
+    Ok(canvas)
+}
+
 fn capture_spectacle_region(
     monitors: &[WaylandMonitor],
     bounds: Rect,
@@ -1374,9 +1420,12 @@ impl Plasma {
     }
 
     fn capture(&mut self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        let result = match &self.source {
+        let result = match &mut self.source {
             OutputCapture::Spectacle => return capture_spectacle_region(&self.monitors, bounds),
             OutputCapture::Grim => capture_grim_region(&self.monitors, bounds),
+            OutputCapture::ImageCopy(source) => {
+                capture_image_copy_region(source, &self.monitors, bounds)
+            }
             OutputCapture::KWin(worker) => capture_kwin_region(worker, &self.monitors, bounds),
         };
         match result {
@@ -1530,6 +1579,7 @@ impl CaptureDriver {
         let session = match tool {
             CaptureTool::KWin => Self::new_kwin(restore_token)?,
             CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(restore_token)?),
+            CaptureTool::ImageCopy => Self::new_image_copy()?,
             _ => Self::new_grim()?,
         };
         Ok(Self {
@@ -1561,6 +1611,19 @@ impl CaptureDriver {
             tool: CaptureTool::Grim,
             bounds: extent(&grim_frame()?),
         })
+    }
+
+    fn new_image_copy() -> Result<CaptureSession, DesktopError> {
+        let mut watcher = kwin::OutputWatcher::connect()?;
+        let outputs = watcher.snapshot()?;
+        let monitors = fallback_monitors_from_outputs(&outputs)?;
+        let source = image_copy::ImageCopy::new(watcher.connection().clone())?;
+        Ok(CaptureSession::Plasma(Box::new(Plasma {
+            watcher,
+            outputs,
+            monitors,
+            source: OutputCapture::ImageCopy(Box::new(source)),
+        })))
     }
 
     fn new_kwin(restore_token: bool) -> Result<CaptureSession, DesktopError> {
@@ -1644,6 +1707,7 @@ impl Driver for CaptureDriver {
             CaptureSession::Hyprland(_) => CaptureTool::Grim,
             CaptureSession::Plasma(session) => match session.source {
                 OutputCapture::Grim => CaptureTool::Grim,
+                OutputCapture::ImageCopy(_) => CaptureTool::ImageCopy,
                 OutputCapture::KWin(_) => CaptureTool::KWin,
                 OutputCapture::Spectacle => CaptureTool::Spectacle,
             },
