@@ -1,4 +1,4 @@
-mod token;
+pub(super) mod token;
 
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
@@ -9,13 +9,13 @@ use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath};
 
-const SERVICE: &str = "org.freedesktop.portal.Desktop";
-const ROOT: &str = "/org/freedesktop/portal/desktop";
+pub(super) const SERVICE: &str = "org.freedesktop.portal.Desktop";
+pub(super) const ROOT: &str = "/org/freedesktop/portal/desktop";
 const CAST: &str = "org.freedesktop.portal.ScreenCast";
-const SESSION: &str = "org.freedesktop.portal.Session";
+pub(super) const SESSION: &str = "org.freedesktop.portal.Session";
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: usize = 128 * 1024 * 1024;
-type Properties = HashMap<String, OwnedVariant>;
+pub(super) type Properties = HashMap<String, OwnedVariant>;
 
 fn failed(error: impl std::fmt::Display) -> DesktopError {
     DesktopError::Backend(format!("Wayland ScreenCast: {error}"))
@@ -25,7 +25,11 @@ fn unavailable(error: impl std::fmt::Display) -> DesktopError {
     DesktopError::Unavailable(format!("Wayland ScreenCast: {error}"))
 }
 
-async fn signals(bus: &Connection, interface: &str, member: &str) -> zbus::Result<MessageStream> {
+pub(super) async fn signals(
+    bus: &Connection,
+    interface: &str,
+    member: &str,
+) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(SERVICE)
@@ -37,39 +41,65 @@ async fn signals(bus: &Connection, interface: &str, member: &str) -> zbus::Resul
 
 // Subscribe before the method call so even a synchronous portal response
 // is queued. Match its actual request object and the method reply's sender.
-async fn request(
+pub(super) async fn request(
     bus: &Connection,
     responses: &mut MessageStream,
+    interface: &str,
     method: &str,
     body: &(impl Serialize + zbus::DynamicType),
 ) -> Result<Properties, DesktopError> {
+    let portal = interface.rsplit('.').next().unwrap_or(interface);
+    let failed =
+        |error: &dyn std::fmt::Display| DesktopError::Backend(format!("Wayland {portal}: {error}"));
     let reply = bus
-        .call_method(Some(SERVICE), ROOT, Some(CAST), method, body)
+        .call_method(Some(SERVICE), ROOT, Some(interface), method, body)
         .await
         .map_err(|e| {
             if method == "CreateSession" {
-                unavailable(e)
+                DesktopError::Unavailable(format!("Wayland {portal}: {e}"))
             } else {
                 // Do not surface a portal error body that may echo the token.
-                failed(format!("{method} failed"))
+                failed(&format!("{method} failed"))
             }
         })?;
-    let path: OwnedObjectPath = reply.body().deserialize().map_err(failed)?;
+    let path: OwnedObjectPath = reply.body().deserialize().map_err(|e| failed(&e))?;
     while let Some(response) = responses.next().await {
-        let response = response.map_err(failed)?;
+        let response = response.map_err(|e| failed(&e))?;
         let header = response.header();
         if header.path() != Some(&path) || header.sender() != reply.header().sender() {
             continue;
         }
         let (code, properties): (u32, Properties) =
-            response.body().deserialize().map_err(failed)?;
+            response.body().deserialize().map_err(|e| failed(&e))?;
         return match code {
             0 => Ok(properties),
             1 => Err(DesktopError::Cancelled),
-            _ => Err(failed(format!("{method} was denied (response {code})"))),
+            _ => Err(failed(&format!("{method} was denied (response {code})"))),
         };
     }
-    Err(failed("portal disconnected"))
+    Err(failed(&"portal disconnected"))
+}
+
+/// Starts a portal session. The returned path identifies it from then on.
+pub(super) async fn create_session(
+    bus: &Connection,
+    responses: &mut MessageStream,
+    interface: &str,
+) -> Result<OwnedObjectPath, DesktopError> {
+    let options = HashMap::from([
+        ("handle_token", handle_token()),
+        ("session_handle_token", handle_token()),
+    ]);
+    let mut created = request(bus, responses, interface, "CreateSession", &options).await?;
+    // The portal returns a string here, but subsequent calls require 'o'.
+    let value = created
+        .remove("session_handle")
+        .ok_or_else(|| failed("missing session handle"))?;
+    OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)
+}
+
+pub(super) fn handle_token() -> Variant<'static> {
+    Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()))
 }
 
 struct Source {
@@ -209,17 +239,9 @@ async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError>
     let closed = signals(&bus, SESSION, "Closed")
         .await
         .map_err(unavailable)?;
-    let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
-    let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
-    let mut created = request(&bus, &mut responses, "CreateSession", &options).await?;
-    // The portal returns a string here, but subsequent calls require 'o'.
-    let value = created
-        .remove("session_handle")
-        .ok_or_else(|| failed("missing session handle"))?;
-    let path =
-        OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
+    let path = create_session(&bus, &mut responses, CAST).await?;
     let mut options = HashMap::from([
-        ("handle_token", token()),
+        ("handle_token", handle_token()),
         ("types", Variant::from(1u32)),
         ("multiple", Variant::from(false)),
     ]);
@@ -230,9 +252,16 @@ async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError>
             .replace(None)
             .map_err(|_| failed("cannot retire ScreenCast selection"))?;
     }
-    request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
-    let options = HashMap::from([("handle_token", token())]);
-    let mut result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
+    request(
+        &bus,
+        &mut responses,
+        CAST,
+        "SelectSources",
+        &(&path, options),
+    )
+    .await?;
+    let options = HashMap::from([("handle_token", handle_token())]);
+    let mut result = request(&bus, &mut responses, CAST, "Start", &(&path, "", options)).await?;
     let replacement = result
         .remove("restore_token")
         .and_then(|value| String::try_from(value).ok());

@@ -1,4 +1,5 @@
-//! ScreenCast selection only. A restore token grants no input or trusted confirmation.
+//! Private storage for portal restore tokens. Each kind has its own file, so a
+//! ScreenCast selection never grants input. Neither grants trusted confirmation.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -12,11 +13,12 @@ use std::path::Path;
 
 use zbus::Variant;
 
-const TOKEN: &CStr = c"screencast-token";
+const SCREENCAST: &CStr = c"screencast-token";
+const REMOTE_DESKTOP: &CStr = c"remote-desktop-token";
 // One JSON string, including quotes and escapes. Never deserialize an options map.
 const MAX_FILE_BYTES: usize = 4096;
 
-pub(super) struct RestoreToken(String);
+pub(in super::super) struct RestoreToken(String);
 
 impl RestoreToken {
     fn new(value: String) -> io::Result<Self> {
@@ -24,7 +26,7 @@ impl RestoreToken {
         if value.trim().is_empty() || value.chars().any(char::is_control) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "invalid ScreenCast token",
+                "invalid portal token",
             ));
         }
         Ok(Self(value))
@@ -41,14 +43,14 @@ fn check_size(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "oversized ScreenCast token",
+            "oversized portal token",
         ));
     }
     Ok(())
 }
 
 /// Only an opted-in store holds a path. Its dedicated directory is created on first save.
-pub(super) struct TokenStore<'a>(Option<&'a Path>);
+pub(in super::super) struct TokenStore<'a>(Option<&'a Path>, &'static CStr);
 
 #[cfg_attr(
     not(test),
@@ -56,12 +58,17 @@ pub(super) struct TokenStore<'a>(Option<&'a Path>);
 )]
 impl<'a> TokenStore<'a> {
     pub(super) fn new(wayland_restore_token: bool, dir: &'a Path) -> Self {
-        Self(wayland_restore_token.then_some(dir))
+        Self(wayland_restore_token.then_some(dir), SCREENCAST)
     }
 
-    /// Prepare ScreenCast SelectSources only. True means a token was supplied.
+    /// COSMIC returns this token only after the user picks "Always allow".
+    pub(in super::super) fn remote_desktop(dir: Option<&'a Path>) -> Self {
+        Self(dir, REMOTE_DESKTOP)
+    }
+
+    /// Prepare SelectSources or SelectDevices. True means a token was supplied.
     /// On a read error the chooser can still run and issue a fresh token.
-    pub(super) fn select_sources(
+    pub(in super::super) fn select_sources(
         &self,
         options: &mut HashMap<&str, Variant<'_>>,
     ) -> io::Result<bool> {
@@ -80,17 +87,17 @@ impl<'a> TokenStore<'a> {
 
     pub(super) fn load(&self) -> io::Result<Option<RestoreToken>> {
         let Some(path) = self.0 else { return Ok(None) };
-        let file = match directory(path, false).and_then(|dir| open_at(&dir, TOKEN, libc::O_RDONLY))
-        {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "refusing a ScreenCast token symlink",
-                ));
-            }
-            other => other?,
-        };
+        let file =
+            match directory(path, false).and_then(|dir| open_at(&dir, self.1, libc::O_RDONLY)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "refusing a portal token symlink",
+                    ));
+                }
+                other => other?,
+            };
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 || !private(&metadata, 0o600) {
             return Err(ErrorKind::PermissionDenied.into());
@@ -103,12 +110,15 @@ impl<'a> TokenStore<'a> {
         RestoreToken::new(value).map(Some)
     }
 
-    /// Save the new ScreenCast Start token. A rejection or missing replacement
+    /// Save the new Start token. A rejection or missing replacement
     /// consumes the old selection too, so pass None to forget it.
-    pub(super) fn replace(&self, value: Option<String>) -> io::Result<Option<RestoreToken>> {
+    pub(in super::super) fn replace(
+        &self,
+        value: Option<String>,
+    ) -> io::Result<Option<RestoreToken>> {
         let Some(path) = self.0 else { return Ok(None) };
         let Some(value) = value else {
-            match directory(path, false).and_then(|dir| remove_at(&dir, TOKEN)) {
+            match directory(path, false).and_then(|dir| remove_at(&dir, self.1)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 other => other?,
             }
@@ -126,7 +136,7 @@ impl<'a> TokenStore<'a> {
             .and_then(|()| file.sync_all())
             .and_then(|()| {
                 // SAFETY: both names are live C strings relative to the same open directory.
-                check_syscall(unsafe { libc::renameat(fd, tmp.as_ptr(), fd, TOKEN.as_ptr()) })
+                check_syscall(unsafe { libc::renameat(fd, tmp.as_ptr(), fd, self.1.as_ptr()) })
             })
             .inspect_err(|_| {
                 let _ = remove_at(&dir, &tmp);

@@ -91,6 +91,21 @@ Copyright (c) 2017 Drew DeVault
 https://gitlab.freedesktop.org/wlroots/wlr-protocols
 Wayland layer-shell protocol definition in protocols/wlr-layer-shell-unstable-v1.xml. MIT.
 
+COSMIC Wayland protocols (cosmic-protocols)
+Copyright (c) 2018-2020 Ilia Bozhinov, 2019 Christopher Billington,
+2020 Isaac Freund, 2022 wb9688, 2022-2024 Victoria Brekenfeld
+https://github.com/pop-os/cosmic-protocols
+Protocol definitions in protocols/cosmic-*-unstable-v1.xml. HPND-sell-variant,
+as stated in each file. The GPL-3.0 Rust crate of the same name is not used.
+
+reis 0.7.1
+https://github.com/ids1024/reis
+libei protocol client. MIT.
+
+xkeysym 0.2.1
+https://github.com/rust-windowing/xkeysym
+Keyboard symbol names. MIT OR Apache-2.0 OR Zlib.
+
 Bundled web fonts (site/assets/fonts)
 -------------------------------------
 JetBrains Mono
@@ -120,6 +135,8 @@ THIRD_PARTY_LICENSES/lru-MIT.txt
 THIRD_PARTY_LICENSES/strum-MIT.txt
 THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt
 THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt
+THIRD_PARTY_LICENSES/cosmic-protocols-HPND.txt
+THIRD_PARTY_LICENSES/reis-MIT.txt
 THIRD_PARTY_LICENSES/zbus-MIT.txt
 THIRD_PARTY_LICENSES/zocket-MIT.txt
 THIRD_PARTY_LICENSES/hyper-util-MIT.txt
