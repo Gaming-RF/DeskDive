@@ -3,7 +3,8 @@
 //! serves native screenshots over `org.kde.KWin.ScreenShot2`. COSMIC (Pop!_OS)
 //! implements `ext-image-copy-capture-v1`, which DeskDive speaks itself. GNOME
 //! uses a session-scoped ScreenCast portal stream, also a KDE fallback.
-//! No global input capabilities are assumed in a Wayland session.
+//! No global input capabilities are assumed in a Wayland session. Only COSMIC
+//! can click and type, after opting in and with the user's permission.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -20,9 +21,14 @@ use zbus::{Fd, OwnedVariant, Variant};
 use super::kwin::{self, LogicalOutput};
 use super::*;
 
+mod cosmic;
 mod hyprland;
 mod image_copy;
+mod input;
+mod keymap;
 mod physical;
+mod remote;
+mod toplevel;
 
 #[derive(Clone, Debug, PartialEq)]
 struct WaylandMonitor {
@@ -46,6 +52,8 @@ pub struct WaylandDesktop {
 struct CaptureDriver {
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
+    /// Only on COSMIC, and only after `[control] wayland_input` opted in.
+    input: Option<Arc<input::Input>>,
 }
 
 enum CaptureSession {
@@ -1478,10 +1486,19 @@ impl WaylandDesktop {
 
     pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let tool = CaptureTool::detect();
+        if settings.wayland_input && tool != CaptureTool::ImageCopy {
+            tracing::warn!(
+                "[control] wayland_input works only on COSMIC. DeskDive can see this \
+                 Wayland desktop but cannot click or type."
+            );
+        }
         let driver = if matches!(tool, CaptureTool::KWin | CaptureTool::Portal) {
             Arc::default()
         } else {
-            let driver = CaptureDriver::open(tool, settings.wayland_restore_token)?;
+            let mut driver = CaptureDriver::open(tool, settings.wayland_restore_token)?;
+            if tool == CaptureTool::ImageCopy && settings.wayland_input {
+                driver.input = input::Input::start();
+            }
             Arc::new(tokio::sync::OnceCell::new_with(Some(driver)))
         };
         Ok(Self {
@@ -1491,6 +1508,11 @@ impl WaylandDesktop {
             tool,
             driver,
         })
+    }
+
+    /// The driver, if this session can click and type at all.
+    fn control(&self) -> Option<&CaptureDriver> {
+        self.driver.get().filter(|driver| driver.input.is_some())
     }
 
     // Driver::monitors is shared by observation and input validation. Open
@@ -1549,28 +1571,101 @@ impl DesktopBackend for WaylandDesktop {
     fn capabilities(&self) -> Capabilities {
         // ScreenCast consent and the evdev opt-in prove neither clean exclusion
         // for Frame Tap nor a live takeover bound for native input.
-        WaylandEvidence::default().capabilities(self.wayland_input)
+        self.driver
+            .get()
+            .map_or_else(WaylandEvidence::default, CaptureDriver::evidence)
+            .capabilities(self.wayland_input)
     }
 
-    // Stage 3 must override apply_paced() here so Calm never falls back to Standard.
     fn apply(
         &self,
-        _: u64,
-        _: Primitive,
-        _: CancellationToken,
+        id: u64,
+        primitive: Primitive,
+        token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        Box::pin(async { Err(unavailable()) })
+        self.apply_paced(id, primitive, crate::control::ActionPacing::Standard, token)
+    }
+
+    // Overridden so Calm never falls back to Standard.
+    fn apply_paced(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        match self.control() {
+            Some(driver) if self.capabilities().input_injection => {
+                driver.apply_paced(id, primitive, pacing, token)
+            }
+            _ => Box::pin(async { Err(unavailable()) }),
+        }
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        if self.monitor {
-            return physical::WAYLAND_MONITOR.sync_scope(self.monitor, physical::events);
+        // Acting on the desktop always needs a way to take over.
+        if self.monitor || self.control().is_some() {
+            return physical::WAYLAND_MONITOR.sync_scope(true, physical::events);
         }
         Box::pin(futures::stream::pending())
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        Box::pin(async { Ok(()) })
+        match self.control() {
+            Some(driver) => driver.release_all_inputs(),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+
+    fn held_inputs(&self) -> Option<crate::control::HeldInputs> {
+        self.control()?.held_inputs()
+    }
+
+    fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+        match self.control() {
+            Some(driver) => driver.window_identity(frame),
+            None => frame.active_window.as_ref().map(WindowIdentity::from),
+        }
+    }
+
+    fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
+        self.control()?.window_geometry(observation_id)
+    }
+
+    fn hit_window(
+        &self,
+        anchor: (i32, i32),
+        foreground: &WindowIdentity,
+    ) -> Option<WindowIdentity> {
+        self.control()?.hit_window(anchor, foreground)
+    }
+
+    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        match self.control() {
+            Some(driver) => driver.preflight(target),
+            None => Box::pin(std::future::ready(CheckResult::Unavailable)),
+        }
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        match self.control() {
+            Some(driver) => DesktopBackend::text_entry_evidence(driver),
+            None => Box::pin(async { Ok(TextEntryEvidence::Unavailable) }),
+        }
+    }
+
+    fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+        match self.control() {
+            Some(driver) => DesktopBackend::list_windows(driver),
+            None => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        match self.control() {
+            Some(driver) => DesktopBackend::focus_window_by_id(driver, id),
+            None => Box::pin(async { Ok(false) }),
+        }
     }
 }
 
@@ -1585,7 +1680,49 @@ impl CaptureDriver {
         Ok(Self {
             core: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
+            input: None,
         })
+    }
+
+    fn evidence(&self) -> WaylandEvidence {
+        self.input
+            .as_ref()
+            .map_or_else(WaylandEvidence::default, |input| input.evidence())
+    }
+
+    fn input(&self) -> Result<&Arc<input::Input>, DesktopError> {
+        self.input.as_ref().ok_or_else(unavailable)
+    }
+
+    /// The displays as of the last capture or `monitors` call.
+    fn layout(&self) -> Vec<WaylandMonitor> {
+        match &*self.capture.lock().unwrap() {
+            CaptureSession::Plasma(session) => session.monitors.clone(),
+            CaptureSession::Hyprland(monitors) => monitors.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn check_target(&self, target: &TargetBinding) -> Result<CheckResult, DesktopError> {
+        let input = self.input()?;
+        let id = target.observation.observation_id.get();
+        let Some(meta) = self
+            .core
+            .metadata()
+            .into_iter()
+            .find(|meta| meta.observation_id == id)
+        else {
+            return Ok(CheckResult::Unavailable);
+        };
+        let monitors = self.monitors()?;
+        let outside = |(x, y): (i32, i32)| {
+            !meta.bounds.contains(x, y) || !monitors.iter().any(|m| m.bounds.contains(x, y))
+        };
+        if monitors != meta.monitors || target.anchor.is_some_and(outside) {
+            return Ok(CheckResult::Changed);
+        }
+        let (binding, revision) = (self.binding(), self.source_revision(id));
+        Ok(input.check(target, &self.layout(), binding, revision))
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
@@ -1763,6 +1900,10 @@ impl Driver for CaptureDriver {
         &self,
         _: &[String],
     ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        if let Some(input) = &self.input {
+            let focused = input.focused(&self.layout())?;
+            return Ok(focused.map(|window| (window.info, window.identity)));
+        }
         if !hyprland::detected() {
             return Ok(None);
         }
@@ -1783,23 +1924,74 @@ impl Driver for CaptureDriver {
             (w, identity)
         }))
     }
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        let (driver, target) = (self.clone(), target.clone());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || driver.check_target(&target))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(CheckResult::Unavailable)
+        })
+    }
+    fn hit_test(&self, point: (i32, i32), foreground: &WindowIdentity) -> Option<WindowIdentity> {
+        let input = self.input.as_ref()?;
+        let layout = self.layout();
+        let focused = input.focused(&layout).ok()??.identity;
+        (focused == *foreground && input.reaches(&layout, point)).then_some(focused)
+    }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        Ok(None)
+        let Some(input) = &self.input else {
+            return Ok(None);
+        };
+        let held = self.core.held();
+        let down = |button| held.contains(&driver::Held::Button(button));
+        Ok(input
+            .pointer(&self.layout())
+            .map(|(x, y)| (x, y, down(MouseButton::Left), down(MouseButton::Right))))
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        self.input()?.move_to(&self.layout(), (x, y))
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        self.input()?.button(&self.layout(), button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.input()?.wheel(&self.layout(), delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        self.input()?.key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key_needs_release(&self, key: &str) -> bool {
+        self.input.as_ref().is_some_and(|input| input.holds(key))
+    }
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        self.input()?.type_text(text).await
+    }
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        let input = self.input()?.clone();
+        let (layout, query) = (self.layout(), input.clone());
+        let focused = tokio::task::spawn_blocking(move || query.focused(&layout))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .map(|window| window.identity);
+        Ok(input.text_entry(focused).await)
+    }
+    async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
+        let input = self.input()?.clone();
+        tokio::task::spawn_blocking(move || input.list())
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))?
+            .map(Some)
+    }
+    async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
+        let (input, id) = (self.input()?.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || input.activate(&id))
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))??;
+        Ok(true)
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         // No physical input monitoring is claimed, so there is nothing to report.
@@ -1807,7 +1999,8 @@ impl Driver for CaptureDriver {
         Box::pin(futures::stream::pending())
     }
     fn caps(&self) -> Capabilities {
-        WaylandEvidence::default().capabilities(false)
+        // An input exists only after opting in.
+        self.evidence().capabilities(self.input.is_some())
     }
 }
 
