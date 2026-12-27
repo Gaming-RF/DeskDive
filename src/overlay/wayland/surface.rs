@@ -61,6 +61,8 @@ pub(super) enum Role {
     Pill,
     Companion,
     Panel,
+    /// Invisible, below a confirmation card.
+    Shield,
 }
 
 pub(super) struct Plane {
@@ -218,6 +220,26 @@ impl Plane {
             pos.local,
             action,
         )
+    }
+
+    pub fn fits(&self, screen: &Screen, bounds: Rect, input: Option<InputShape>) -> bool {
+        self.screen == *screen && self.bounds == bounds && self.input == input
+    }
+
+    pub fn is(&self, id: &wayland_client::backend::ObjectId) -> bool {
+        self.surface.as_ref().is_some_and(|s| s.wl.id() == *id)
+    }
+
+    /// Where the pointer is on this surface's own pixels, if it can click there.
+    pub fn touched(
+        &self,
+        id: &wayland_client::backend::ObjectId,
+        pos: Position,
+    ) -> Option<(i32, i32)> {
+        let surface = self.surface.as_ref().filter(|s| s.wl.id() == *id)?;
+        let logical = surface.placement?.bounds;
+        let (x, y) = super::pointer::to_pixels(surface.pixels?, logical, pos.local);
+        surface.input?.contains(x, y).then_some((x, y))
     }
 
     pub fn prepare(&mut self, shell: &Shell, usable: Option<Rect>, pointer: &mut Pointer) -> bool {
@@ -534,6 +556,7 @@ impl Surface {
             Role::Pill => "deskdive-pill",
             Role::Companion => "deskdive-companion",
             Role::Panel => "deskdive-panel",
+            Role::Shield => "deskdive-shield",
         };
         let layer = shell.shell.get_layer_surface(
             &wl,

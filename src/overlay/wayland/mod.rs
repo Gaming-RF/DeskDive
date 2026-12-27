@@ -11,9 +11,10 @@ use super::{
     FaceKind, InputShape, OverlayError, ResultOf,
     native::{DrawUpdate, Surfaces, UiInput},
 };
-use crate::desktop::Rect;
+use crate::desktop::{InputSource, Rect, wayland::approval::CARD};
 use display::Display;
 use output::Screen;
+use pointer::{Action, Position};
 use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -22,10 +23,13 @@ use std::{
 };
 use surface::{Plane, Role, Shell};
 use tiny_skia::Pixmap;
-use wayland_client::Connection;
+use tokio::time::Instant as Clock;
+use wayland_client::{Connection, backend::ObjectId};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// Long enough to recheck an approved action after its card is gone.
+const LINGER: Duration = Duration::from_secs(1);
 
 fn backend(e: impl std::fmt::Display) -> OverlayError {
     OverlayError::Backend(format!("Wayland HUD: {e}"))
@@ -40,6 +44,13 @@ pub(crate) fn has_layer_shell() -> Option<bool> {
     Some(display.has_layer_shell())
 }
 
+/// On the card, in its own pixels.
+struct Click {
+    surface: ObjectId,
+    point: (i32, i32),
+    time: u32,
+}
+
 pub(in crate::overlay) struct Windows {
     canvases: Vec<Plane>,
     face: Option<Plane>,
@@ -52,6 +63,16 @@ pub(in crate::overlay) struct Windows {
     screens: Vec<Screen>,
     usable: Option<(String, Rect)>,
     relayout: bool,
+    /// The face is a confirmation card, which decides only physical clicks.
+    card: bool,
+    /// Without it, the window below would see the pointer and could light up
+    /// while the card makes way for a capture. That would pass for a change
+    /// since the review.
+    shield: Option<Plane>,
+    /// When to give up the shield of a card that is gone.
+    linger: Option<Instant>,
+    /// A click on the card whose physical press has not been reported yet.
+    unproven: Option<Click>,
     receiver: UnixStream,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -73,9 +94,10 @@ impl Windows {
         let (receiver, sender) = UnixStream::pair().map_err(backend)?;
         receiver.set_nonblocking(true).map_err(backend)?;
         sender.set_nonblocking(true).map_err(backend)?;
-        let wake = Arc::new(move || {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = (&sender).write(&[1]);
         });
+        CARD.attach(wake.clone());
         Ok(Self {
             display,
             xdg,
@@ -90,6 +112,10 @@ impl Windows {
             panel: None,
             visible: false,
             canvas_reset: false,
+            card: false,
+            shield: None,
+            linger: None,
+            unproven: None,
         })
     }
 
@@ -120,6 +146,7 @@ impl Windows {
         for plane in self
             .canvases
             .iter_mut()
+            .chain(self.shield.as_mut().filter(|_| self.visible))
             .chain(&mut self.face)
             .chain(&mut self.panel)
         {
@@ -137,6 +164,7 @@ impl Windows {
             for plane in self
                 .canvases
                 .iter_mut()
+                .chain(&mut self.shield)
                 .chain(&mut self.face)
                 .chain(&mut self.panel)
             {
@@ -195,6 +223,101 @@ impl Windows {
         Ok(())
     }
 
+    /// Reads clicks and scrolling on a confirmation card. It has no other input.
+    fn card_input(
+        &mut self,
+        surface: &ObjectId,
+        position: Position,
+        action: Action,
+    ) -> Option<UiInput> {
+        let point = self.card_point(surface, position)?;
+        match action {
+            Action::Scroll(rows) => Some(UiInput::CardScroll(rows)),
+            Action::Press => {
+                // Nobody can approve what they do not see.
+                self.unproven = self.visible.then(|| Click {
+                    surface: surface.clone(),
+                    point,
+                    time: position.time,
+                });
+                // Stop works at once and for anyone. A decision needs proof.
+                self.proven().or(Some(UiInput::Click(
+                    point.0,
+                    point.1,
+                    InputSource::Synthetic,
+                    Clock::now(),
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    /// The last click on the card, once its physical press is known.
+    fn proven(&mut self) -> Option<UiInput> {
+        let click = self.unproven.as_ref()?;
+        if !self.on_card(&click.surface) {
+            self.unproven = None;
+            return None;
+        }
+        let at = CARD.claim(click.time)?;
+        let (x, y) = self.unproven.take()?.point;
+        Some(UiInput::Click(x, y, InputSource::Physical, at))
+    }
+
+    /// The shield has the shape and place of the card, so it stands in for it.
+    fn on_card(&self, surface: &ObjectId) -> bool {
+        self.card && (self.face.iter().chain(&self.shield)).any(|plane| plane.is(surface))
+    }
+
+    fn card_point(&self, surface: &ObjectId, position: Position) -> Option<(i32, i32)> {
+        (self.face.iter().chain(&self.shield)).find_map(|plane| plane.touched(surface, position))
+    }
+
+    /// Tells the input monitor whether the pointer is on the card.
+    fn follow_pointer(&self) {
+        let pointer = self.display.state.pointer.location();
+        CARD.point_at(
+            pointer
+                .filter(|_| self.card)
+                .and_then(|(surface, position)| self.card_point(surface, position)),
+        );
+    }
+
+    fn stage_shield(
+        &mut self,
+        screen: &Screen,
+        bounds: Rect,
+        input: Option<InputShape>,
+    ) -> ResultOf<()> {
+        self.linger = None;
+        if (self.shield.as_ref()).is_some_and(|shield| shield.fits(screen, bounds, input)) {
+            return Ok(());
+        }
+        let clear = Pixmap::new(bounds.width, bounds.height)
+            .ok_or_else(|| backend("the confirmation card is empty"))?;
+        Plane::stage(
+            &mut self.shield,
+            &self.shell,
+            screen,
+            Role::Shield,
+            (&clear, bounds, None),
+            input,
+            true,
+        )?;
+        CARD.shielded(true);
+        Ok(())
+    }
+
+    fn drop_shield(&mut self) -> ResultOf<()> {
+        self.linger = None;
+        if self.shield.take().is_some() {
+            // Input travels on another connection, so wait for COSMIC.
+            self.display.sync(TIMEOUT)?;
+        }
+        CARD.shielded(false);
+        Ok(())
+    }
+
     fn change_outputs(&mut self, screens: Vec<Screen>) {
         // The renderer retains the Canvas when only the display scale or
         // identity changed. Keep its pixels across the new configure cycle.
@@ -215,9 +338,19 @@ impl Windows {
         // The next layout resolves the saved monitor (or its fallback).
         self.face = None;
         self.panel = None;
+        self.shield = None;
+        CARD.shielded(false);
         self.display.state.closed = false;
         self.screens = screens;
         self.usable = None;
+    }
+}
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        // A press must not pass for one on a card that is gone.
+        CARD.point_at(None);
+        CARD.shielded(false);
     }
 }
 
@@ -240,13 +373,23 @@ impl Surfaces for Windows {
             && !self.display.state.closed
             && self.display.state.pointer.pending.is_empty()
         {
+            let linger = (self.linger).map(|at| at.saturating_duration_since(Instant::now()));
+            let timeout = timeout.into_iter().chain(linger).min();
             self.display.read(self.receiver.as_raw_fd(), timeout)?;
         }
         let _ = self.receiver.read(&mut [0; 1024]);
         Ok(())
     }
     fn supports_confirmation(&self) -> bool {
-        false
+        CARD.available()
+    }
+
+    fn confirmation(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        Arc::new(|| CARD.available())
+    }
+
+    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
+        CARD.scroll_hit(hit);
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
@@ -311,16 +454,28 @@ impl Surfaces for Windows {
             .screens
             .iter()
             .find(|s| s.id == update.dock_id)
-            .ok_or_else(|| backend("wl_output"))?;
+            .ok_or_else(|| backend("wl_output"))?
+            .clone();
         if self.usable.as_ref().is_some_and(|(id, _)| *id != screen.id) {
             self.usable = None;
         }
         let (role, mask) = match update.face {
             FaceKind::Companion => (Role::Companion, update.pill_input),
             FaceKind::Pill => (Role::Pill, update.pill_input),
-            // Layer shell has no attested source for approval.
-            FaceKind::Trusted => (Role::Pill, None),
+            FaceKind::Trusted => (Role::Pill, update.pill_input.filter(|_| CARD.available())),
         };
+        if update.face == FaceKind::Trusted {
+            self.card = true;
+            self.stage_shield(&screen, update.pill_bounds, mask)?;
+        } else if std::mem::take(&mut self.card) {
+            let pointer = self.display.state.pointer.location();
+            if pointer.is_some_and(|(surface, at)| self.card_point(surface, at).is_some()) {
+                self.linger = Some(Instant::now() + LINGER);
+            } else {
+                self.drop_shield()?;
+            }
+        }
+        let screen = &screen;
         if role == Role::Companion && mask.is_none() {
             // Tray-only has no chrome: even a transparent 1px stand-in is
             // invalid with set_buffer_scale(2) and no viewporter.
@@ -361,6 +516,7 @@ impl Surfaces for Windows {
             // for configure or release. Animation-only updates stay paced.
             self.set_visible(true)?;
         }
+        self.follow_pointer();
         Ok(())
     }
 
@@ -383,6 +539,11 @@ impl Surfaces for Windows {
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
         self.visible = visible;
+        if self.card {
+            // An overlay that stays hidden must not go on absorbing clicks.
+            self.linger = (!visible).then(|| Instant::now() + LINGER);
+        }
+        self.follow_pointer();
         self.sync_layers(false)
     }
 
@@ -400,18 +561,30 @@ impl Surfaces for Windows {
         // invalidates their hits, but an already pressed Stop must still stop.
         let mut inputs = Vec::new();
         for (id, pos, action) in std::mem::take(&mut self.display.state.pointer.pending) {
-            if let Some(input) = self
+            if !self.card
+                && matches!(action, Action::Leave)
+                && self.shield.as_ref().is_some_and(|shield| shield.is(&id))
+            {
+                self.linger = Some(Instant::now());
+            } else if self.on_card(&id) {
+                inputs.extend(self.card_input(&id, pos, action));
+            } else if let Some(input) = self
                 .face
                 .iter()
                 .chain(&self.panel)
                 .find_map(|plane| plane.input(&id, pos, action))
             {
                 // wl_pointer loses the implicit grab on leave or seat removal.
-                if matches!(action, pointer::Action::Leave) {
+                if matches!(action, Action::Leave) {
                     inputs.push(UiInput::CancelDrag);
                 }
                 inputs.push(input);
             }
+        }
+        inputs.extend(self.proven());
+        self.follow_pointer();
+        if CARD.shield_unwanted() || self.linger.is_some_and(|until| until <= Instant::now()) {
+            self.drop_shield()?;
         }
         if self.display.state.outputs_changed {
             let screens = self.display.screens(self.xdg.as_ref())?;

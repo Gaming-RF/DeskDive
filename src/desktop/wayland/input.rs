@@ -4,6 +4,7 @@
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 
+use super::approval::CARD;
 use super::remote::Remote;
 use super::toplevel::{Focused, Windows};
 use super::*;
@@ -64,7 +65,15 @@ impl Input {
             pointer_verified: ready,
             // COSMIC lets go of everything when the connection ends.
             release_verified: ready,
-            ..Default::default()
+            // The overlay leaves the screen before each capture.
+            clean_exclusion: ready,
+            // COSMIC delivers a click only to the surface it lands on, and
+            // `approval` accepts it only with a matching physical press.
+            trusted_presentation: ready,
+            focus_and_hit_ownership: ready,
+            physical_approval: ready,
+            // Not tried on COSMIC.
+            hold_verified: false,
         }
     }
 
@@ -142,6 +151,7 @@ impl Input {
         monitors: &[WaylandMonitor],
         point: (i32, i32),
     ) -> Result<(), DesktopError> {
+        unshielded()?;
         self.remote.move_to(monitors, point)?;
         *self.aim.lock().unwrap() = Some(point);
         Ok(())
@@ -196,6 +206,7 @@ impl Input {
         if !pressed {
             return held.release(key, |code| self.remote.key(code, false));
         }
+        unshielded()?;
         let unknown = || DesktopError::InvalidInput(format!("no key for {key} in this layout"));
         let wanted = symbol(key).ok_or_else(unknown)?;
         let (keymap, layout) = self.remote.keymap()?;
@@ -213,6 +224,7 @@ impl Input {
     }
 
     pub(super) async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        unshielded()?;
         let (keymap, layout) = self.remote.keymap()?;
         let typed: Vec<_> = text
             .chars()
@@ -279,6 +291,13 @@ impl Input {
             _ => TextEntryEvidence::Unavailable.sampled_in(focused),
         }
     }
+}
+
+/// The confirmation card shields the windows below it until DeskDive acts.
+fn unshielded() -> Result<(), DesktopError> {
+    CARD.lift_shield()
+        .then_some(())
+        .ok_or(DesktopError::Cancelled)
 }
 
 /// Whether XWayland has the keyboard. Assumes so if it cannot tell.

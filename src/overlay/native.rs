@@ -176,7 +176,7 @@ pub struct NativeOverlay {
     shared: Shared,
     events: Events,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    supports_confirmation: bool,
+    confirmation: Arc<dyn Fn() -> bool + Send + Sync>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -235,7 +235,10 @@ impl NativeOverlay {
         create: impl FnOnce() -> ResultOf<S> + Send + 'static,
         options: HudOptions,
     ) -> ResultOf<Self> {
-        type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool);
+        type Startup = (
+            Option<Arc<dyn Fn() + Send + Sync>>,
+            Arc<dyn Fn() -> bool + Send + Sync>,
+        );
         let (ready, started) = mpsc::sync_channel::<ResultOf<Startup>>(1);
         let (tx, rx) = mpsc::channel::<Request>();
         let tx = Arc::new(tx);
@@ -263,7 +266,7 @@ impl NativeOverlay {
                     return;
                 }
                 let waker = windows.waker();
-                let supports_confirmation = windows.supports_confirmation();
+                let confirmation = windows.confirmation();
                 let wake_pending = worker_state.wake_pending.clone();
                 let mut hud = Hud::with_options(windows, sink.clone(), options, worker_state);
                 if let Err(e) = platform::install(&mut hud.windows, weak.clone(), waker.clone()) {
@@ -284,10 +287,7 @@ impl NativeOverlay {
                 }));
                 hud.chrome
                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
-                if ready
-                    .send(Ok((waker.clone(), supports_confirmation)))
-                    .is_err()
-                {
+                if ready.send(Ok((waker.clone(), confirmation))).is_err() {
                     return;
                 }
                 let has_waker = waker.is_some();
@@ -362,13 +362,13 @@ impl NativeOverlay {
                 let _ = hud.windows.set_editing(false);
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
-        let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
+        let (waker, confirmation) = started.recv().map_err(|_| closed())??;
         Ok(Self {
             requests: Some(tx),
             shared,
             events,
             waker,
-            supports_confirmation,
+            confirmation,
             worker: Some(worker),
         })
     }
@@ -440,7 +440,7 @@ impl Overlay for NativeOverlay {
     }
 
     fn supports_confirmation(&self) -> bool {
-        self.supports_confirmation && self.is_visible_surface()
+        (self.confirmation)() && self.is_visible_surface()
     }
 
     fn is_visible_surface(&self) -> bool {
@@ -1983,7 +1983,7 @@ impl<S: Surfaces> Hud<S> {
                     if !self.chrome.compact
                         && Chrome::allows_panel(&state, &self.context.presentation) =>
                 {
-                    // Layer-shell can operate ordinary controls but cannot attest a decision.
+                    // Layer-shell alone cannot attest a decision, only operate ordinary controls.
                     let layout = self.layout.as_ref().unwrap();
                     if layout.contains(x, y) {
                         match layout.hit_test(&state, x, y, now, InputSource::Synthetic) {

@@ -21,6 +21,7 @@ use zbus::{Fd, OwnedVariant, Variant};
 use super::kwin::{self, LogicalOutput};
 use super::*;
 
+pub(crate) mod approval;
 mod cosmic;
 mod hyprland;
 mod image_copy;
@@ -1604,10 +1605,28 @@ impl DesktopBackend for WaylandDesktop {
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         // Acting on the desktop always needs a way to take over.
-        if self.monitor || self.control().is_some() {
+        if let Some(input) = self.control().and_then(|driver| driver.input.clone()) {
+            use approval::CARD;
+            // Without this monitor no click on a confirmation card counts.
+            let ready = move || input.evidence().supports_confirmation(true);
+            let mut backing = Some(CARD.back(ready));
+            let events = physical::events_and_touches(|time, at| CARD.pressed(time, at));
+            return Box::pin(futures::StreamExt::map(events, move |mut event| {
+                match &mut event {
+                    Ok(event) => CARD.observe(event),
+                    Err(_) => drop(backing.take()),
+                }
+                event
+            }));
+        }
+        if self.monitor {
             return physical::WAYLAND_MONITOR.sync_scope(true, physical::events);
         }
         Box::pin(futures::stream::pending())
+    }
+
+    fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+        self.control().and(approval::CARD.scroll_owner())
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {

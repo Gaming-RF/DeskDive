@@ -218,11 +218,14 @@ impl Dedup {
     }
 }
 
-fn read_sample(
-    mut reader: impl Read,
-    buttons_only: bool,
-    motion: &mut (f64, f64),
-) -> io::Result<Option<Sample>> {
+struct Record {
+    /// The kernel's monotonic clock.
+    time: Duration,
+    at: Instant,
+    fields: (u16, u16, i32),
+}
+
+fn read_record(mut reader: impl Read) -> io::Result<Record> {
     let mut bytes = [0; size_of::<libc::input_event>()];
     if reader.read(&mut bytes)? != bytes.len() {
         return Err(io::Error::new(
@@ -246,59 +249,79 @@ fn read_sample(
             "invalid evdev timestamp",
         ));
     }
-    let time = Duration::new(sec as u64, usec as u32 * 1000);
-    // linux/input-event-codes.h. Never pass through typed text or a trusted hit.
-    let kind = match (ty, code, value) {
-        (EV_SYN, SYN_DROPPED, _) => return Err(io::Error::other("evdev SYN_DROPPED")),
-        (EV_KEY, _, 2) => return Ok(None), // kernel autorepeat
-        (EV_KEY, BTN_LEFT..=BTN_MIDDLE, 0 | 1) => InputKind::Button {
-            button: match code {
-                BTN_LEFT => MouseButton::Left,
-                BTN_RIGHT => MouseButton::Right,
-                _ => MouseButton::Middle,
+    Ok(Record {
+        time: Duration::new(sec as u64, usec as u32 * 1000),
+        at,
+        fields: (ty, code, value),
+    })
+}
+
+#[allow(dead_code)] // The tests' shorthand for both steps.
+fn read_sample(
+    reader: impl Read,
+    buttons_only: bool,
+    motion: &mut (f64, f64),
+) -> io::Result<Option<Sample>> {
+    read_record(reader)?.sample(buttons_only, motion)
+}
+
+impl Record {
+    fn sample(self, buttons_only: bool, motion: &mut (f64, f64)) -> io::Result<Option<Sample>> {
+        let Self { time, at, fields } = self;
+        let (ty, code, value) = fields;
+        // linux/input-event-codes.h. Never pass through typed text or a trusted hit.
+        let kind = match (ty, code, value) {
+            (EV_SYN, SYN_DROPPED, _) => return Err(io::Error::other("evdev SYN_DROPPED")),
+            (EV_KEY, _, 2) => return Ok(None), // kernel autorepeat
+            (EV_KEY, BTN_LEFT..=BTN_MIDDLE, 0 | 1) => InputKind::Button {
+                button: match code {
+                    BTN_LEFT => MouseButton::Left,
+                    BTN_RIGHT => MouseButton::Right,
+                    _ => MouseButton::Middle,
+                },
+                pressed: value == 1,
+                on_overlay: false,
             },
-            pressed: value == 1,
-            on_overlay: false,
-        },
-        _ if buttons_only => return Ok(None),
-        // Composite interfaces can also emit BTN_TOUCH and BTN_TOOL_*.
-        (EV_KEY, BTN_TOUCH | 0x140..=0x148 | 0x14d..=0x14f, _) => return Ok(None),
-        (EV_KEY, _, 0 | 1) => InputKind::Key {
-            key: match code {
-                KEY_ESC => "Escape",
-                66 => "F8",
-                _ => "Key",
+            _ if buttons_only => return Ok(None),
+            // Composite interfaces can also emit BTN_TOUCH and BTN_TOOL_*.
+            (EV_KEY, BTN_TOUCH | 0x140..=0x148 | 0x14d..=0x14f, _) => return Ok(None),
+            (EV_KEY, _, 0 | 1) => InputKind::Key {
+                key: match code {
+                    KEY_ESC => "Escape",
+                    66 => "F8",
+                    _ => "Key",
+                }
+                .into(),
+                pressed: value == 1,
+            },
+            (EV_REL, _, 0) => return Ok(None),
+            (EV_REL, 0, dx) => {
+                motion.0 += f64::from(dx);
+                return Ok(None);
             }
-            .into(),
-            pressed: value == 1,
-        },
-        (EV_REL, _, 0) => return Ok(None),
-        (EV_REL, 0, dx) => {
-            motion.0 += f64::from(dx);
-            return Ok(None);
-        }
-        (EV_REL, 1, dy) => {
-            motion.1 += f64::from(dy);
-            return Ok(None);
-        }
-        (EV_SYN, SYN_REPORT, _) if *motion != (0., 0.) => {
-            // SYN_REPORT timestamps the complete vector for mirrored-feed deduplication.
-            let (dx, dy) = std::mem::take(motion);
-            InputKind::Motion { dx, dy }
-        }
-        (EV_REL, 6 | 8, delta) => InputKind::Scroll { delta },
-        _ => return Ok(None),
-    };
-    Ok(Some(Sample {
-        time,
-        code,
-        event: InputEvent {
-            source: InputSource::Physical,
-            at,
-            server_time_ms: Some(time.as_millis() as u32),
-            kind,
-        },
-    }))
+            (EV_REL, 1, dy) => {
+                motion.1 += f64::from(dy);
+                return Ok(None);
+            }
+            (EV_SYN, SYN_REPORT, _) if *motion != (0., 0.) => {
+                // SYN_REPORT timestamps the complete vector for mirrored-feed deduplication.
+                let (dx, dy) = std::mem::take(motion);
+                InputKind::Motion { dx, dy }
+            }
+            (EV_REL, 6 | 8, delta) => InputKind::Scroll { delta },
+            _ => return Ok(None),
+        };
+        Ok(Some(Sample {
+            time,
+            code,
+            event: InputEvent {
+                source: InputSource::Physical,
+                at,
+                server_time_ms: Some(time.as_millis() as u32),
+                kind,
+            },
+        }))
+    }
 }
 
 fn register(file: File) -> io::Result<AsyncFd<File>> {
@@ -361,7 +384,12 @@ fn changed(mut file: &File) -> io::Result<()> {
 type OpenDevice = fn(&Path) -> io::Result<Option<Device>>;
 type Feed = BoxStream<'static, io::Result<(Arc<str>, RawFd, Option<Sample>)>>;
 
+/// Learns when a finger lands on a touchpad, by the kernel's milliseconds.
+/// A tap clicks without pressing any button, so no event reports it.
+type Touched = fn(u32, Instant);
+
 struct Monitor {
+    touched: Touched,
     dir: PathBuf,
     watch: AsyncFd<File>,
     open: OpenDevice,
@@ -408,8 +436,9 @@ pub(super) fn probe() -> io::Result<usize> {
 }
 
 impl Monitor {
-    fn start(dir: &Path, open: OpenDevice) -> io::Result<Self> {
+    fn start(dir: &Path, open: OpenDevice, touched: Touched) -> io::Result<Self> {
         let mut monitor = Self {
+            touched,
             dir: dir.into(),
             watch: watch(dir)?, // arm before the first snapshot
             open,
@@ -443,6 +472,7 @@ impl Monitor {
             let file = register(device.file)?;
             let group = Arc::<str>::from(device.group);
             let buttons_only = device.buttons_only;
+            let touched = self.touched;
             has_escape |= device.escape;
             self.active.insert(path, ino);
             self.feeds.push(
@@ -451,7 +481,11 @@ impl Monitor {
                     move |(file, group, mut motion)| async move {
                         let sample = file
                             .async_io(Interest::READABLE, |f| {
-                                read_sample(f, buttons_only, &mut motion)
+                                let record = read_record(f)?;
+                                if buttons_only && record.fields == (EV_KEY, BTN_TOUCH, 1) {
+                                    touched(record.time.as_millis() as u32, record.at);
+                                }
+                                record.sample(buttons_only, &mut motion)
                             })
                             .await?;
                         let item = (group.clone(), file.as_raw_fd(), sample);
@@ -489,7 +523,11 @@ impl Monitor {
 }
 
 fn monitor(dir: &Path, open: OpenDevice) -> Events {
-    let monitor = Monitor::start(dir, open)
+    monitor_touches(dir, open, |_, _| {})
+}
+
+fn monitor_touches(dir: &Path, open: OpenDevice, touched: Touched) -> Events {
+    let monitor = Monitor::start(dir, open, touched)
         .map_err(|e| DesktopError::Unavailable(format!("Wayland evdev: {e}")));
     // The first loss is terminal. Drop all fds before delivering the error so
     // the owner can revoke and release without a silent reconnect.
@@ -527,6 +565,11 @@ fn when_enabled(start: impl FnOnce() -> Events) -> Events {
 #[allow(dead_code)] // Capture-only sessions do not start an intervention monitor.
 pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
     when_enabled(|| monitor(Path::new("/dev/input"), evdev))
+}
+
+#[allow(dead_code)] // Included directly by tests/native_linux_suite.rs.
+pub(super) fn events_and_touches(touched: Touched) -> Events {
+    monitor_touches(Path::new("/dev/input"), evdev, touched)
 }
 
 #[cfg(test)]
@@ -796,6 +839,49 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn only_a_finger_landing_on_a_touchpad_counts_as_a_touch() {
+        static TOUCHES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["event0", "event1"] {
+            let path =
+                CString::new(dir.path().join(name).into_os_string().into_encoded_bytes()).unwrap();
+            // SAFETY: `path` is a valid nul-terminated string.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let open = |path: &Path| {
+            let file = (fs::OpenOptions::new().read(true).write(true))
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?;
+            let touchpad = path.ends_with("event1");
+            Ok(Some(Device {
+                file,
+                group: if touchpad { "touchpad" } else { "keyboard" }.into(),
+                escape: !touchpad,
+                buttons_only: touchpad,
+            }))
+        };
+        let mut events = monitor_touches(dir.path(), open, |time, _| {
+            TOUCHES.lock().unwrap().push(time);
+        });
+        let send = |name: &str, records: &[Vec<u8>]| {
+            let mut device = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join(name))
+                .unwrap();
+            io::Write::write_all(&mut device, &records.concat()).unwrap();
+        };
+        // The monitor opens the devices once it is polled.
+        assert!(futures::poll!(events.next()).is_pending());
+        let touch = |us, value| record(us, EV_KEY, BTN_TOUCH, value);
+        send("event0", &[touch(1_000, 1)]);
+        let button = record(9_000, EV_KEY, BTN_LEFT, 1);
+        send("event1", &[touch(5_000, 1), touch(7_000, 0), button]);
+        let event = events.next().await.unwrap().unwrap();
+        assert!(matches!(event.kind, InputKind::Button { .. }));
+        assert_eq!(*TOUCHES.lock().unwrap(), [5]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -583,7 +583,7 @@ fn queued_hud() -> (NativeOverlay, Hud<TestSurfaces>, mpsc::Receiver<Request>) {
         shared: hud.shared.clone(),
         events: hud.events.clone(),
         waker: None,
-        supports_confirmation: true,
+        confirmation: Arc::new(|| true),
         worker: None,
     };
     (overlay, hud, rx)

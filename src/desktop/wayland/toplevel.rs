@@ -55,7 +55,8 @@ use crate::overlay::wayland::layer_shell::{
 const WHAT: &str = "COSMIC window list";
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// DeskDive's drawing layer spans the screen but lets every click through.
-const CLICK_THROUGH: &str = "deskdive-canvas";
+/// The shield below a confirmation card goes away before DeskDive acts.
+const HARMLESS: [&str; 2] = ["deskdive-canvas", "deskdive-shield"];
 const SENSOR: &str = "deskdive-sensor";
 /// They reserve no space while set to hide.
 const BARS: [&str; 2] = ["Panel", "Dock"];
@@ -143,7 +144,7 @@ struct Cover {
 
 impl Cover {
     fn new(id: String, name: &str, exclusive: u32, layer: Layer, area: Rect) -> Option<Self> {
-        if matches!(layer, Layer::Background | Layer::Bottom) || name == CLICK_THROUGH {
+        if matches!(layer, Layer::Background | Layer::Bottom) || HARMLESS.contains(&name) {
             return None;
         }
         let bar = exclusive != 0 || BARS.contains(&name);

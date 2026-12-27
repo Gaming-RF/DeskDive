@@ -397,6 +397,11 @@ trait Surfaces {
     fn supports_confirmation(&self) -> bool {
         true
     }
+    /// The same answer for other threads, where it can change over time.
+    fn confirmation(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let supported = self.supports_confirmation();
+        std::sync::Arc::new(move || supported)
+    }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())

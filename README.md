@@ -110,7 +110,7 @@ DeskDive is split into four layers: entry points (`ui`, `cli`, `mcp`, `uplink`, 
 
 - **Physical takeover**: Moving your mouse past deadband or pressing any key pauses automation immediately and releases held inputs.
 - **Instant stop**: Double `Escape` or clicking HUD `Stop` halts the session right away.
-- **Local `Confirm` gate**: Risky actions pause until you click `Confirm` on the local desktop overlay. MCP callers and synthetic events cannot approve it. When a Wayland pointer backend cannot verify physical input origin, confirmation cards return `Unavailable`.
+- **Local `Confirm` gate**: Risky actions pause until you click `Confirm` on the local desktop overlay. MCP callers and synthetic events cannot approve it. On COSMIC, a click counts only together with a matching press of a real device. Where a Wayland desktop cannot verify physical input origin, confirmation cards return `Unavailable`.
 - **HUD exclusion**: DeskDive omits its own floating overlay from screenshot frames.
 
 | Mode | Data leaving the machine | Destination |

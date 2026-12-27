@@ -1,5 +1,6 @@
-//! Local Pill, companion and panel input only. Wayland pointer events cannot
-//! establish the physical origin required for trusted confirmation.
+//! Local Pill, companion and panel input. Wayland pointer events alone cannot
+//! establish the physical origin required for trusted confirmation. On COSMIC,
+//! `desktop::wayland::approval` supplies it for the confirmation card.
 use super::{InputShape, Rect, UiInput, display::State, surface::Role};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
@@ -11,6 +12,8 @@ use wayland_client::{
 pub(super) struct Position {
     pub local: (f64, f64),
     pub pixels: Option<Rect>,
+    /// When the compositor says the last button event happened.
+    pub time: u32,
 }
 
 #[derive(Default)]
@@ -38,6 +41,11 @@ impl Pointer {
         self.focus.as_ref().filter(|_| self.held)
     }
 
+    /// The surface under the pointer, and where on it.
+    pub fn location(&self) -> Option<(&ObjectId, Position)> {
+        Some((self.focus.as_ref()?, self.position))
+    }
+
     pub fn before_move(&mut self, pixels: Rect) {
         // Sway keeps reporting motion from the grab's initial origin. A button
         // release has no coordinates, so keep the last sample's own origin too.
@@ -56,6 +64,7 @@ impl Pointer {
         self.position = Position {
             local,
             pixels: None,
+            time: 0,
         };
         self.push(Action::Motion);
     }
@@ -64,6 +73,7 @@ impl Pointer {
         self.position = Position {
             local,
             pixels: self.origin,
+            time: 0,
         };
         self.push(if self.held {
             Action::Drag
@@ -171,11 +181,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             Button {
                 button: 0x110, // Linux BTN_LEFT
                 state: WEnum::Value(button),
+                time,
                 ..
-            } => p.button(button == wl_pointer::ButtonState::Pressed),
+            } => {
+                p.position.time = time;
+                p.button(button == wl_pointer::ButtonState::Pressed);
+            }
             _ => {}
         }
     }
+}
+
+/// Where a point of a surface lies in its bitmap.
+pub(super) fn to_pixels(bounds: Rect, logical: Rect, (x, y): (f64, f64)) -> (i32, i32) {
+    let scale = |at: f64, pixels: u32, size: u32| (at * pixels as f64 / size as f64).floor() as i32;
+    (
+        scale(x, bounds.width, logical.width),
+        scale(y, bounds.height, logical.height),
+    )
 }
 
 pub(super) fn translate(
@@ -183,17 +206,16 @@ pub(super) fn translate(
     bounds: Rect,
     logical: Rect,
     input: InputShape,
-    (x, y): (f64, f64),
+    local: (f64, f64),
     action: Action,
 ) -> Option<UiInput> {
-    let x = (x * bounds.width as f64 / logical.width as f64).floor() as i32;
-    let y = (y * bounds.height as f64 / logical.height as f64).floor() as i32;
+    let (x, y) = to_pixels(bounds, logical, local);
     let inside = input.contains(x, y);
     if !inside && matches!(action, Action::Press | Action::Scroll(_)) {
         return None;
     }
     match role {
-        Role::Canvas => None,
+        Role::Canvas | Role::Shield => None,
         Role::Panel => Some(match action {
             Action::Press => UiInput::PanelClick(x, y),
             Action::Scroll(rows) => UiInput::PanelScroll(rows),
