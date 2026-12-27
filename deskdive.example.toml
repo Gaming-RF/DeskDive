@@ -34,6 +34,7 @@ action_block_enabled = false
 unknown_text_focus = "block"
 interrupt_on_external_input = false
 wayland_monitor = false
+wayland_input = false     # COSMIC only: click and type, see docs/wayland.md
 wayland_restore_token = false
 # Optional voice capture timing & wake words (wake_enabled = true requires a
 # loopback speech endpoint such as local Whisper on 127.0.0.1/localhost):

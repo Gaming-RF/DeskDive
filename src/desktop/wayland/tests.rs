@@ -13,6 +13,7 @@ fn desktop() -> CaptureDriver {
         height: 1,
     };
     CaptureDriver {
+        input: None,
         core: Arc::default(),
         capture: Arc::new(Mutex::new(CaptureSession::Single {
             tool: CaptureTool::Grim,

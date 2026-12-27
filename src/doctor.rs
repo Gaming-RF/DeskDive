@@ -333,9 +333,9 @@ fn wayland_input_monitor(
         }
         Err(err) => {
             let fix = if err.kind() == io::ErrorKind::PermissionDenied {
-                "grant read access to /dev/input/event* (for example, add your user to the input group or configure a local udev ACL) for [control] wayland_monitor = true"
+                "grant read access to /dev/input/event* (for example, add your user to the input group or configure a local udev ACL) for [control] wayland_monitor or wayland_input"
             } else {
-                "attach a physical keyboard readable under /dev/input/event* or set [control] wayland_monitor = false"
+                "attach a physical keyboard readable under /dev/input/event* or set [control] wayland_monitor = false and wayland_input = false"
             };
             report.check(
                 "Wayland input monitor",
@@ -347,15 +347,8 @@ fn wayland_input_monitor(
     }
 }
 
-/// Probe the overlay independently, even if capture needs additional tools.
 #[cfg(target_os = "linux")]
-async fn wayland_display(
-    report: &mut Report,
-    request: CaptureRequest,
-    exclusions: &[String],
-    _wayland_monitor: bool,
-) -> Result<(), super::Error> {
-    use deskdive::session::Session;
+fn capture_only(report: &mut Report) {
     report.check(
         DoctorCheckInputInjection,
         false,
@@ -365,17 +358,68 @@ async fn wayland_display(
         ),
         "use --session x11 to drive XWayland windows only",
     );
+}
+
+/// Only checks what clicking and typing need. Asking for permission would open
+/// a dialog.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn cosmic_input(
+    report: &mut Report,
+    enabled: bool,
+    types: Option<u32>,
+    probe: impl FnOnce() -> io::Result<usize>,
+) {
+    const KEYBOARD_AND_POINTER: u32 = 3;
+    let (ok, detail, fix) = if !enabled {
+        (
+            false,
+            "off. DeskDive cannot click or type",
+            "set wayland_input = true under [control]",
+        )
+    } else if types.is_none_or(|t| t & KEYBOARD_AND_POINTER != KEYBOARD_AND_POINTER) {
+        (
+            false,
+            "COSMIC's RemoteDesktop portal is not available",
+            "install or update xdg-desktop-portal-cosmic, then log in again",
+        )
+    } else if probe().is_err() {
+        (
+            false,
+            "off, because DeskDive cannot tell when you take over",
+            "see Wayland input monitor below",
+        )
+    } else {
+        (true, "ready. COSMIC asks for permission on first use", "")
+    };
+    report.check(DoctorCheckInputInjection, ok, detail, fix);
+}
+
+/// Probe the overlay independently, even if capture needs additional tools.
+#[cfg(target_os = "linux")]
+async fn wayland_display(
+    report: &mut Report,
+    request: CaptureRequest,
+    exclusions: &[String],
+    _control: &deskdive::config::ControlSettings,
+) -> Result<(), super::Error> {
+    use deskdive::session::Session;
+    #[cfg(not(feature = "wayland"))]
+    capture_only(report);
     #[cfg(feature = "wayland")]
     {
-        use deskdive::desktop::wayland::CaptureTool;
-        remote_desktop(
-            report,
-            deskdive::diagnostics::remote_desktop_device_types().await,
-        );
+        use deskdive::desktop::wayland::{CaptureTool, probe_evdev_monitor};
+        let types = deskdive::diagnostics::remote_desktop_device_types().await;
+        let cosmic = CaptureTool::detect() == CaptureTool::ImageCopy;
+        if cosmic {
+            cosmic_input(report, _control.wayland_input, types, probe_evdev_monitor);
+        } else {
+            capture_only(report);
+        }
+        remote_desktop(report, types);
         wayland_input_monitor(
             report,
-            _wayland_monitor,
-            deskdive::desktop::wayland::probe_evdev_monitor,
+            _control.wayland_monitor || (cosmic && _control.wayland_input),
+            probe_evdev_monitor,
         );
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
@@ -492,7 +536,7 @@ async fn display(
     hud: overlay::HudOptions,
     request: CaptureRequest,
     exclusions: &[String],
-    _wayland_monitor: bool,
+    _control: &deskdive::config::ControlSettings,
 ) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
     let (desktop, xwayland) = {
@@ -547,7 +591,7 @@ async fn display(
                     report.check(DoctorCheckDisplayControl, true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    return wayland_display(report, request, exclusions, _wayland_monitor).await;
+                    return wayland_display(report, request, exclusions, _control).await;
                 }
                 session == Session::Wayland && control.backend == Session::X11
             }
@@ -905,7 +949,7 @@ pub async fn run_with_options(
         hud,
         request,
         &config.privacy.excluded_apps,
-        config.control.wayland_monitor,
+        &config.control,
     )
     .await
     {
@@ -1064,6 +1108,32 @@ mod tests {
             assert_eq!(json["name"], "Remote desktop devices");
             assert_eq!(json["detail"], english);
             assert_eq!(json["ok"], types.is_some());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[test]
+    fn cosmic_input_names_the_first_missing_requirement() {
+        use super::{Report, cosmic_input, io};
+
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        type Probe = fn() -> io::Result<usize>;
+        let cases: [(bool, Option<u32>, Probe, Option<&str>); 5] = [
+            (false, Some(3), || Ok(1), Some("wayland_input = true")),
+            (true, None, || Ok(1), Some("xdg-desktop-portal-cosmic")),
+            (true, Some(1), || Ok(1), Some("xdg-desktop-portal-cosmic")),
+            (true, Some(3), denied, Some("Wayland input monitor")),
+            (true, Some(7), || Ok(1), None),
+        ];
+        for (enabled, types, probe, fix) in cases {
+            let mut report = Report::default();
+            cosmic_input(&mut report, enabled, types, probe);
+            let json = serde_json::to_value(&report.0[0]).unwrap();
+            assert_eq!(json["ok"], fix.is_none());
+            match fix {
+                Some(fix) => assert!(json["fix"].as_str().unwrap().contains(fix), "{json}"),
+                None => assert!(json["fix"].is_null()),
+            }
         }
     }
 

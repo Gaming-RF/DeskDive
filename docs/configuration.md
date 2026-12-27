@@ -89,6 +89,7 @@ Under `[control]`:
 - `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.
 - `conversational_pointing`: opt-in Hold-F8 pointing cue (disabled unless configured).
 - `wayland_monitor`: `false` by default. Enables opt-in read-only evdev monitoring for physical interruption tracking on Linux Wayland.
+- `wayland_input`: `false` by default. Lets DeskDive click and type on COSMIC after you allow it in COSMIC's own dialog. Requires readable `/dev/input/event*` devices and turns on the same monitoring as `wayland_monitor`. See [Clicking and typing](wayland.md#clicking-and-typing).
 - `wayland_restore_token`: `false` by default. Permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. Grants no input or approval rights.
 
 ### Voice capture timing and wake words

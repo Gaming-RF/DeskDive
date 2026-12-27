@@ -257,8 +257,8 @@ pub struct Control {
 const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Native Wayland \
     control is capture-only for now. Try it with --session wayland.";
 
-const COSMIC_NOTE: &str = "COSMIC desktop, captured natively. Clicks and typing are not available \
-    yet. Use --session x11 to drive its X11 windows only.";
+const COSMIC_NOTE: &str = "COSMIC desktop, captured natively. To let DeskDive click and type, set \
+    wayland_input = true under [control]. --session x11 drives X11 windows only.";
 
 /// COSMIC itself, not a wlroots compositor nested in it, which inherits
 /// `XDG_CURRENT_DESKTOP`.
